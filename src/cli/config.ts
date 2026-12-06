@@ -5,7 +5,7 @@
  * any host overrides. The hash cache the library uses is persisted separately
  * since it's large and churns on every invocation.
  */
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -132,6 +132,34 @@ export interface FileStoreOptions {
   env?: Readonly<Record<string, string | undefined>>;
   /** an explicit path for the hash cache, e.g. from `--cache-file` */
   cacheFile?: string;
+  /**
+   * where to report a corrupt hash cache that was set aside
+   *
+   * @defaultValue a line on stderr
+   */
+  warn?: (message: string) => void;
+}
+
+const stderrWarn = (message: string): void =>
+  void process.stderr.write(`rmapi: warning: ${message}\n`);
+
+/** a unique suffix so concurrent writers never share a temporary file */
+let tempCounter = 0;
+function tempSuffix(): string {
+  ++tempCounter;
+  return `.${String(process.pid)}.${String(tempCounter)}.${Math.random().toString(36).slice(2)}.tmp`;
+}
+
+/** whether text parses as a json object, which every valid cache is */
+function isJsonObject(text: string): boolean {
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return (
+      typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+    );
+  } catch {
+    return false;
+  }
 }
 
 function isMissing(ex: unknown): boolean {
@@ -148,9 +176,15 @@ class FileStore implements ConfigStore {
   readonly #configFile: string;
   readonly #cacheFile: string;
   readonly #dir: string;
+  readonly #warn: (message: string) => void;
 
-  constructor(dir: string, cacheFile: string | undefined) {
+  constructor(
+    dir: string,
+    cacheFile: string | undefined,
+    warn: (message: string) => void,
+  ) {
     this.#dir = dir;
+    this.#warn = warn;
     this.#configFile = join(dir, "config.json");
     this.#cacheFile = cacheFile ?? join(dir, "cache.json");
   }
@@ -182,9 +216,25 @@ class FileStore implements ConfigStore {
     }
   }
 
+  /**
+   * write a file atomically
+   *
+   * The text goes to a uniquely named temporary file next to the target, which
+   * is then renamed over it. A rename within a directory is atomic, so a crash
+   * or a concurrent writer leaves either the old file or a complete new one,
+   * never a torn mix of the two. Several jobs sharing one config directory
+   * persist the hash cache after every invocation, so this matters.
+   */
   async #write(file: string, text: string): Promise<void> {
     await mkdir(this.#dir, { recursive: true, mode: 0o700 });
-    await writeFile(file, text, { mode: fileMode });
+    const temp = `${file}${tempSuffix()}`;
+    try {
+      await writeFile(temp, text, { mode: fileMode });
+      await rename(temp, file);
+    } catch (ex) {
+      await rm(temp, { force: true });
+      throw ex;
+    }
   }
 
   async read(): Promise<Config> {
@@ -213,15 +263,39 @@ class FileStore implements ConfigStore {
     await this.#write(this.#configFile, `${JSON.stringify(merged, null, 2)}\n`);
   }
 
+  /**
+   * read the persisted hash cache
+   *
+   * The cache only saves requests, so a corrupt one shouldn't take every
+   * command down with it. Anything that isn't a json object is moved aside to
+   * `<cache>.corrupt`, reported through `warn`, and read as empty, so the next
+   * invocation rebuilds it from scratch.
+   */
   async readCache(): Promise<string | undefined> {
+    let text: string;
     try {
-      return await readFile(this.#cacheFile, "utf8");
+      text = await readFile(this.#cacheFile, "utf8");
     } catch (ex) {
       if (isMissing(ex)) {
         return undefined;
       }
       throw ex;
     }
+    if (isJsonObject(text)) {
+      return text;
+    }
+    const aside = `${this.#cacheFile}.corrupt`;
+    try {
+      await rename(this.#cacheFile, aside);
+      this.#warn(
+        `the hash cache '${this.#cacheFile}' was corrupt; moved it to '${aside}' and starting with an empty cache`,
+      );
+    } catch {
+      this.#warn(
+        `the hash cache '${this.#cacheFile}' was corrupt; ignoring it and starting with an empty cache`,
+      );
+    }
+    return undefined;
   }
 
   async writeCache(dump: string): Promise<void> {
@@ -254,7 +328,7 @@ class FileStore implements ConfigStore {
  */
 export function fileStore(
   dir?: string,
-  { env = {}, cacheFile }: FileStoreOptions = {},
+  { env = {}, cacheFile, warn = stderrWarn }: FileStoreOptions = {},
 ): ConfigStore {
-  return new FileStore(dir ?? defaultConfigDir(env), cacheFile);
+  return new FileStore(dir ?? defaultConfigDir(env), cacheFile, warn);
 }

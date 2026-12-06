@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The cli now writes `config.json` and the hash cache atomically, to a unique
+  temporary file that is renamed over the target. A plain `writeFile` could
+  leave a torn file when a write was interrupted or when several processes
+  sharing one config directory persisted the cache at once; a torn cache then
+  failed every command with a bare `JSON.parse` error such as
+  `Bad control character in string literal`, before any request was made.
+- A corrupt hash cache no longer takes the cli down. It is moved aside to
+  `<cache>.corrupt` with a warning on stderr and read as empty, so the next
+  invocation rebuilds it. Before, even `rmapi cache clear` failed on it.
+
 ## [12.0.1] - 2026-07-25
 
 ### Fixed
