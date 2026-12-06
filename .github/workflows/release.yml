@@ -1,16 +1,36 @@
-# Publish a tagged release to npm, then the GitHub release; keep the name release.yml for npm trusted publishing.
+# Build a release and attach its tarball to a GitHub release, then deploy docs.
+#
+# Runs on its own when a v* tag is pushed, and is called by cut.yml after it
+# bumps the version. Keep the name release.yml for npm trusted publishing.
+#
+# npm publishing only runs when the repository variable NPM_PUBLISH is "true",
+# since that needs trusted publishing set up for the package on npmjs.com.
 name: release
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.3.0)"
+        description: "Release tag to build (e.g. v12.0.3); the tag must exist"
         required: true
         type: string
+  workflow_call:
+    inputs:
+      tag:
+        description: "Release tag to create (e.g. v12.0.3)"
+        required: true
+        type: string
+      ref:
+        description: "Commit to build and tag when the tag doesn't exist yet"
+        required: false
+        type: string
+        default: ""
 
 permissions:
-  contents: write # create the GitHub release
+  contents: write # create the tag and the GitHub release
   id-token: write # trusted publishing to npm
+  actions: write # dispatch docs
 
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
@@ -18,29 +38,53 @@ env:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.ref || inputs.tag || github.ref }}
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
+      - name: Check the tag matches package.json
+        run: |
+          version="v$(node -p 'require("./package.json").version')"
+          if [ "$version" != "$TAG" ]; then
+            echo "::error::tag $TAG does not match package.json version $version"
+            exit 1
+          fi
       - run: bun export
-      # node 24 ships npm 11.x, required for OIDC trusted publishing
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "24"
-          registry-url: "https://registry.npmjs.org"
-      - run: npm publish --provenance --access public --ignore-scripts
-      # attach the packed tarball so it can be installed by url, which needs no
-      # bun, no devDependencies, and runs no lifecycle scripts
+      # the tarball installs by url with no bun, no devDependencies and no
+      # lifecycle scripts, which is how downstream images install this
       - name: Pack the release tarball
         id: pack
         run: |
           tarball=$(npm pack --ignore-scripts --silent)
           echo "tarball=${tarball}" >> "$GITHUB_OUTPUT"
-      - name: Create GitHub release
+      # The release is created through the api, which also creates the tag when
+      # it doesn't exist yet. A tag pushed with the workflow token was rejected
+      # before, and a token-pushed tag wouldn't trigger on:push anyway.
+      - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
+          TARBALL: ${{ steps.pack.outputs.tarball }}
         run: |
-          gh release create "${{ inputs.tag }}" --generate-notes --verify-tag \
-            "${{ steps.pack.outputs.tarball }}"
+          sha=$(git rev-parse HEAD)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "$TARBALL" --clobber
+          else
+            gh release create "$TAG" --target "$sha" --title "$TAG" \
+              --generate-notes "$TARBALL"
+          fi
+      - if: vars.NPM_PUBLISH == 'true'
+        # node 24 ships npm 11.x, required for OIDC trusted publishing
+        uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          registry-url: "https://registry.npmjs.org"
+      - if: vars.NPM_PUBLISH == 'true'
+        run: npm publish --provenance --access public --ignore-scripts
+      - name: Deploy docs for the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run docs.yml --ref main -f tag="$TAG"

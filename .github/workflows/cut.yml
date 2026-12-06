@@ -1,4 +1,5 @@
-# Cut a release: the sole writer to main -- bump + changelog + tag, then dispatch release + docs off the tag.
+# Cut a release: bump + changelog on main, then release.yml tags it, publishes the
+# GitHub release with its tarball, and deploys docs.
 name: cut
 on:
   workflow_dispatch:
@@ -47,10 +48,12 @@ jobs:
     needs: changelog
     runs-on: ubuntu-latest
     permissions:
-      contents: write # push the bump + tag
-      actions: write # dispatch release + docs
+      contents: write # push the bump
     env:
       VERSION: ${{ needs.changelog.outputs.version }}
+    outputs:
+      tag: v${{ needs.changelog.outputs.version }}
+      sha: ${{ steps.push.outputs.sha }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -61,18 +64,26 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: changelog
-      - name: Commit, tag, and trigger release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Commit and push the bump
+        id: push
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add package.json CHANGELOG.md
           git commit -m "v${VERSION}"
-          # branch first, tag second (never --follow-tags): a moved main is rejected before the tag exists
+          # a moved main is rejected here, before anything is tagged
           git push origin HEAD:main
-          git tag -a "v${VERSION}" -m "v${VERSION}"
-          git push origin "v${VERSION}"
-          # token-pushed tags don't fire on:push, so dispatch instead
-          gh workflow run release.yml --ref main -f tag="v${VERSION}"
-          gh workflow run docs.yml --ref main -f tag="v${VERSION}"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+  # tags the bump through the release api rather than a git push: a tag pushed
+  # with the workflow token was rejected, and wouldn't trigger on:push anyway
+  release:
+    needs: cut
+    permissions:
+      contents: write
+      id-token: write
+      actions: write
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.cut.outputs.tag }}
+      ref: ${{ needs.cut.outputs.sha }}

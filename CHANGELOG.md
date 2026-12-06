@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Releases are built in CI end to end. `release.yml` now also runs when a `v*`
+  tag is pushed, checks the tag against `package.json`, attaches the packed
+  tarball to a GitHub release and deploys the docs. `cut.yml` calls it after
+  pushing the version bump, and the release api creates the tag, since a tag
+  pushed with the workflow token was rejected and stopped 12.0.2 halfway. npm
+  publishing only runs when the repository variable `NPM_PUBLISH` is `true`.
+
 ## [12.0.2] - 2026-12-06
 
 ### Fixed
